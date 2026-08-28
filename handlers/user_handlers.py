@@ -1,128 +1,169 @@
-from time import sleep
+import asyncio
+import logging
+import os
 
-from aiogram import Bot, F, Router
-from aiogram.types import InputFile
+from aiogram import F, Router
 from aiogram.filters import Command, CommandStart, StateFilter
-from aiogram.types import CallbackQuery, Message
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.filters.state import State, StatesGroup
-from aiogram.fsm.state import default_state
 from aiogram.fsm.context import FSMContext
-from aiogram.types import FSInputFile
-from aiogram.types import ReplyKeyboardRemove
+from aiogram.fsm.state import default_state
+from aiogram.types import CallbackQuery, FSInputFile, Message, ReplyKeyboardRemove
 
-
-
-
-from keyboards.main_menu import get_main_menu
 from keyboards.resolutions_kb import create_resolutions_keyboard
-from config_data.config import Config, load_config
-from services.tools import get_video_info, download_video, move_downloaded_file, is_valid_youtube_url
+from services.tools import (
+    MAX_TELEGRAM_FILE_SIZE,
+    NoMatchingFormatError,
+    cleanup_download_artifacts,
+    download_video,
+    get_video_info,
+    is_valid_youtube_url,
+)
 
+logger = logging.getLogger(__name__)
 router = Router()
-config: Config = load_config()
 
-storage = MemoryStorage()
+GREETING_TEXT = 'Отправьте ссылку на видео в формате https://youtube.com/.. или https://youtu.be/..'
+INVALID_URL_TEXT = (
+    'Неправильная ссылка, отправьте корректную ссылку на видео '
+    'в формате https://youtube.com/.. или https://youtu.be/..'
+)
+NO_VIDEO_INFO_TEXT = (
+    'Не удалось получить данные о видео, отправьте корректную ссылку '
+    'на видео в формате https://youtube.com/.. или https://youtu.be/..'
+)
+NO_RESOLUTIONS_TEXT = 'Для этого видео не нашлось доступных для скачивания разрешений.'
+DOWNLOAD_ERROR_TEXT = 'Произошла ошибка при загрузке или отправке видео. Попробуйте другое видео или разрешение.'
+FILE_TOO_LARGE_TEXT = (
+    'Файл получился больше 50 МБ — Telegram не позволяет ботам отправлять такие файлы. '
+    'Попробуйте выбрать меньшее разрешение.'
+)
+NOTHING_TO_CANCEL_TEXT = 'Отменять нечего.\n'
+CANCELLED_TEXT = 'Вы отменили загрузку видео\n\n'
+CHOOSE_RESOLUTION_TEXT = (
+    'Для загрузки видео выберите разрешение '
+    '(или выполните команду /cancel для отмены загрузки видео):'
+)
+
 
 class FSMVideo(StatesGroup):
     download_video = State()
 
 
 @router.message(CommandStart())
-async def process_start_command(message: Message, bot: Bot):
-    await message.answer(
-        text='Онтправьте ссылку на видео в формате https://youtube.com/.. или https://youtu.be/..',
-        reply_markup=ReplyKeyboardRemove())
+async def process_start_command(message: Message):
+    await message.answer(text=GREETING_TEXT, reply_markup=ReplyKeyboardRemove())
 
 
 @router.message(Command(commands='cancel'), StateFilter(default_state))
 async def process_cancel_command(message: Message):
-    await message.answer(text='ℹ️ Отменять нечего.\n',
-                         reply_markup=ReplyKeyboardRemove())
-    
+    await message.answer(text=NOTHING_TO_CANCEL_TEXT, reply_markup=ReplyKeyboardRemove())
+
 
 @router.message(Command(commands='cancel'), StateFilter(FSMVideo.download_video))
 async def process_cancel_command_state(message: Message, state: FSMContext):
-    await message.answer(text='Вы отменили загрузку видео\n\n',
-                         reply_markup=ReplyKeyboardRemove())
+    await message.answer(text=CANCELLED_TEXT, reply_markup=ReplyKeyboardRemove())
     await state.clear()
 
 
 @router.message(F.text, StateFilter(default_state))
-async def process_get_url_command(callback: CallbackQuery, state: FSMContext):
-    print('URL recieved')
-    url = callback.text
-    if is_valid_youtube_url(url):
-        video_info = get_video_info(url)
-        if video_info:
-            is_short = video_info['is_short']
-            resolutions = video_info['uniq_v_resolutions'] if is_short else video_info['uniq_h_resolutions']
-            resolutions.sort()
-            resolutions = [resolution + 'p' for resolution in resolutions]
-            resolution_word = 'вертикальное' if is_short else 'горизонтальное'
+async def process_get_url_command(message: Message, state: FSMContext):
+    url = message.text
 
-            message_text = f"""
-        {video_info['title']}
-Длительность: {video_info['duration']}
-Просмотры: {video_info['view_count']}
-Лайки: {video_info['like_count']}
-Дата загрузки: {video_info['upload_date']}
+    if not is_valid_youtube_url(url):
+        await message.answer(text=INVALID_URL_TEXT, reply_markup=ReplyKeyboardRemove())
+        return
 
-Для загрузки видео выберите {resolution_word} разрешение (или выполните команду /cancel для отмены загрузки видео):
-        """
-            
-            await state.update_data(url=url)
-            await state.update_data(is_short=is_short)
-            
-            await callback.answer_photo(
-                photo=video_info['thumbnail'],
-                caption=message_text,
-                reply_markup=create_resolutions_keyboard(*resolutions)
-            )
-            await state.set_state(FSMVideo.download_video)
+    try:
+        # yt-dlp синхронный и делает сетевые запросы — уводим его в отдельный
+        # поток, чтобы не блокировать event loop и остальных пользователей бота.
+        video_info = await asyncio.to_thread(get_video_info, url)
+    except Exception:
+        logger.exception('Необработанная ошибка при получении информации о видео: %s', url)
+        video_info = None
+
+    if not video_info:
+        await message.answer(text=NO_VIDEO_INFO_TEXT, reply_markup=ReplyKeyboardRemove())
+        return
+
+    is_short = video_info['is_short']
+    resolutions = video_info['uniq_v_resolutions'] if is_short else video_info['uniq_h_resolutions']
+    if not resolutions:
+        await message.answer(text=NO_RESOLUTIONS_TEXT, reply_markup=ReplyKeyboardRemove())
+        return
+
+    resolutions = sorted(resolutions, key=int)
+    resolution_buttons = [f'{resolution}p' for resolution in resolutions]
+    resolution_word = 'вертикальное' if is_short else 'горизонтальное'
+
+    message_text = (
+        f"{video_info['title']}\n"
+        f"Длительность: {video_info['duration']}\n"
+        f"Просмотры: {video_info['view_count']}\n"
+        f"Лайки: {video_info['like_count']}\n"
+        f"Дата загрузки: {video_info['upload_date']}\n\n"
+        f"Для загрузки видео выберите {resolution_word} разрешение "
+        f"(или выполните команду /cancel для отмены загрузки видео):"
+    )
+    keyboard = create_resolutions_keyboard(*resolution_buttons)
+
+    await state.update_data(url=url, is_short=is_short)
+
+    try:
+        if video_info.get('thumbnail'):
+            await message.answer_photo(photo=video_info['thumbnail'], caption=message_text, reply_markup=keyboard)
         else:
-            await callback.answer(
-                text='Не удалось получить данные о видео или неправильная ссылка, отправьте корректную ссылку на видео в формате https://youtube.com/.. или https://youtu.be/..',
-                reply_markup=ReplyKeyboardRemove()
-            )
-    else:
-        await callback.answer(
-                text='Неправильная ссылка, отправьте корректную ссылку на видео в формате https://youtube.com/.. или https://youtu.be/..',
-                reply_markup=ReplyKeyboardRemove()
-            )
+            await message.answer(text=message_text, reply_markup=keyboard)
+    except Exception:
+        # Например, недоступна превьюшка — не критично, отправляем текстом.
+        logger.exception('Не удалось отправить превью для %s, отправляю текстом', url)
+        await message.answer(text=message_text, reply_markup=keyboard)
+
+    await state.set_state(FSMVideo.download_video)
 
 
 @router.callback_query(F.data, StateFilter(FSMVideo.download_video))
 async def process_download_video(callback: CallbackQuery, state: FSMContext):
-    print('Handled')
+    await callback.answer()
+
     resolution = callback.data[:-1]
-    video_dict = await state.get_data()
-    url = video_dict['url']
-    is_short = video_dict['is_short']
-    id = callback.from_user.id
+    video_data = await state.get_data()
+    url = video_data.get('url')
+    is_short = video_data.get('is_short')
+
+    if not url:
+        await callback.message.answer(text=DOWNLOAD_ERROR_TEXT, reply_markup=ReplyKeyboardRemove())
+        await state.clear()
+        return
+
+    output_file_path = None
     try:
-        output_file_path = download_video(url, resolution, is_short, id)
-        print(output_file_path)
-        # Чтение файла и создание объекта InputFile одним действием
-        with open(output_file_path, 'rb'):
+        output_file_path = await asyncio.to_thread(
+            download_video, url, resolution, is_short, callback.from_user.id
+        )
+
+        file_size = os.path.getsize(output_file_path)
+        if file_size > MAX_TELEGRAM_FILE_SIZE:
+            await callback.message.answer(text=FILE_TOO_LARGE_TEXT, reply_markup=ReplyKeyboardRemove())
+        else:
             input_file = FSInputFile(output_file_path)
             await callback.message.answer_video(
                 video=input_file,
                 caption=f'Видео скачано в разрешении {resolution}p',
-                reply_markup=ReplyKeyboardRemove()
+                reply_markup=ReplyKeyboardRemove(),
             )
-            move_downloaded_file(output_file_path)
-            await state.clear()
-    except Exception as e:
-                print(f'Exception in proccess download video: {e}')
-                await callback.message.answer(
-                    text='Произошла ошибка при загрузке или отправке видео.',
-                    reply_markup=ReplyKeyboardRemove()
-                )
-                await state.clear()
+    except NoMatchingFormatError:
+        logger.exception('Не нашёлся формат %sp для %s', resolution, url)
+        await callback.message.answer(text=DOWNLOAD_ERROR_TEXT, reply_markup=ReplyKeyboardRemove())
+    except Exception:
+        logger.exception('Ошибка при загрузке/отправке видео %s (%sp)', url, resolution)
+        await callback.message.answer(text=DOWNLOAD_ERROR_TEXT, reply_markup=ReplyKeyboardRemove())
+    finally:
+        # Файл всегда удаляется — и при успехе, и при ошибке, — чтобы downloads/
+        # не разрастался и не заполнил диск.
+        await asyncio.to_thread(cleanup_download_artifacts, output_file_path)
+        await state.clear()
 
 
 @router.message(F.text, StateFilter(FSMVideo.download_video))
-async def content_type_example(msg: Message):
-    await msg.answer('Для загрузки видео выберите разрешение (или выполните команду /cancel для отмены загрузки видео):')
-
+async def process_unexpected_message(message: Message):
+    await message.answer(text=CHOOSE_RESOLUTION_TEXT)

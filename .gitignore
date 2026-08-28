@@ -145,7 +145,6 @@ env.bak/
 venv.bak/
 .downloads
 .archive
-downloads/
 archive/
 
 
@@ -210,3 +209,11 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# macOS
+.DS_Store
+
+# Учётные данные yt-dlp — не должны попадать в репозиторий
+cookies*.txt
+*.cookies
+botlog.log.*

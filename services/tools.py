@@ -1,163 +1,194 @@
-import re
+import logging
 import os
-import shutil
-from functools import partial
-from pprint import pprint
+import re
 from datetime import datetime
+from functools import partial
+from urllib.parse import parse_qs, urlparse
 
 from yt_dlp import YoutubeDL
 
-# To update yt_dlp execute pip install -U yt-dlp
-# If 404 error
+logger = logging.getLogger(__name__)
 
+# Стандартный лимит Telegram Bot API на отправку файла ботом.
+MAX_TELEGRAM_FILE_SIZE = 50 * 1024 * 1024
 
-resolution_pattern = r'\b\d+x\d+\b'
-downloads_dir = 'downloads'
-archive_dir = 'archive'
+RESOLUTION_PATTERN = r'\b\d+x\d+\b'
+VIDEO_ID_PATTERN = re.compile(r'[a-zA-Z0-9_-]{11}$')
+DOWNLOADS_DIR = 'downloads'
 VIDEO_EXT = 'mp4'
 
 
-def is_valid_youtube_url(url):
-    full_pattern = r'^https?://(?:(?:www\.)?youtube\.com/(?:watch|embed)(?:\?(?!.*list=).*&)?v=([a-zA-Z0-9_-]{11}))'
-    short_pattern = r'^https?://youtu\.be/([a-zA-Z0-9_-]{11})'
-    shorts_pattern = r'^https?://(?:(?:www\.)?youtube\.com/shorts/([a-zA-Z0-9_-]{11}))'
-    
-    if re.match(full_pattern, url):
-        return True
-    elif re.match(short_pattern, url):
-        return True
-    elif re.match(shorts_pattern, url):
-        return True
-    else:
+class NoMatchingFormatError(Exception):
+    """Не нашлось видео- или аудиоформата под запрошенное разрешение."""
+
+
+def is_valid_youtube_url(url: str) -> bool:
+    """Проверяет, что строка — валидная ссылка на видео/Shorts YouTube.
+
+    Разбирает URL через urllib, а не хрупким регэкспом: реальные ссылки,
+    скопированные из приложения или браузера, почти всегда содержат
+    дополнительные параметры (&t=, &si=, &list= и т.д.), и порядок
+    параметров не гарантирован.
+    """
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
         return False
 
+    if parsed.scheme not in ('http', 'https'):
+        return False
 
-def get_video_info(url):
+    host = (parsed.hostname or '').lower()
+    path = parsed.path
+
+    if host == 'youtu.be':
+        return bool(VIDEO_ID_PATTERN.fullmatch(path.lstrip('/')))
+
+    if host in ('youtube.com', 'www.youtube.com', 'm.youtube.com'):
+        if path == '/watch':
+            values = parse_qs(parsed.query).get('v')
+            return bool(values) and bool(VIDEO_ID_PATTERN.fullmatch(values[0]))
+        if path.startswith('/embed/'):
+            return bool(VIDEO_ID_PATTERN.fullmatch(path[len('/embed/'):]))
+        if path.startswith('/shorts/'):
+            return bool(VIDEO_ID_PATTERN.fullmatch(path[len('/shorts/'):]))
+
+    return False
+
+
+def extract_unique_resolutions(formats):
+    """Собирает уникальные горизонтальные/вертикальные разрешения из списка форматов yt-dlp.
+
+    Не полагается на порядок форматов (в отличие от прежней реализации) —
+    просто фильтрует всё, что похоже на "ШИРИНАxВЫСОТА", поэтому не может
+    упасть с NameError на видео без подходящих форматов.
+    """
+    h_resolutions = set()
+    v_resolutions = set()
+    for fmt in formats or []:
+        resolution = fmt.get('resolution') or ''
+        if re.match(RESOLUTION_PATTERN, resolution):
+            h, v = resolution.split('x')
+            h_resolutions.add(h)
+            v_resolutions.add(v)
+    return sorted(h_resolutions, key=int), sorted(v_resolutions, key=int)
+
+
+def get_video_info(url: str):
+    """Возвращает краткую информацию о видео или None, если не удалось получить."""
     ydl_opts = {
         'quiet': True,
         'no_warnings': True,
-        # 'proxy': '213.139.221.151:9994:WagubQ:HjuXEb'
-        # 'cookiefile': 'cookies_a.txt',
-        # 'cookies-from-browser': True
     }
-    with YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        try:
+    try:
+        with YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
-        except Exception as e:
-            print(f'Ошибка при получении информации о видео [get_video_info]: {e}')
-            return False
-        formats = info.get('formats')
-        resolutions = [format['resolution'] for format in formats]
-        resolutions = resolutions[::-1]
-        h_resolutions = []
-        v_resolutions = []
-        uniq_h_resolutions = []
-        uniq_v_resolutions = []
-        for resolution in resolutions:
-            if re.match(resolution_pattern, resolution):
-                h_resolution = resolution.split('x')[0]
-                h_resolutions.append(h_resolution)
-                v_resolution = resolution.split('x')[-1]
-                v_resolutions.append(v_resolution)
-            else:
-                break
-        if h_resolution:
-            uniq_h_resolutions = list(set(h_resolutions))
-        if v_resolution:
-            uniq_v_resolutions = list(set(v_resolutions))
+    except Exception:
+        logger.exception('Не удалось получить информацию о видео: %s', url)
+        return None
 
-        video_info = {
-            'uniq_h_resolutions' : uniq_h_resolutions,
-            'uniq_v_resolutions' : uniq_v_resolutions,
-            'title': info.get('title'),
-            'resolution': info.get('resolution'),
-            'video_ext': info.get('video_ext'),
-            'duration': f'{info.get("duration", 0) // 60}:{info.get("duration", 0) % 60:02d}',
-            'upload_date': datetime.strptime(info.get('upload_date'), '%Y%m%d').strftime('%d.%m.%Y'),
-            'uploader': info.get('uploader'),
-            'view_count': info.get('view_count'),
-            'thumbnail': info.get('thumbnail'),
-            'like_count': info.get('like_count'),
-            'comment_count': info.get('comment_count'),
-            'description': info.get('description'),
-            'average_rating': info.get('average_rating'),
-            'categories': info.get('categories'),
-            'tags': info.get('tags'),
-            'is_short': True if '/shorts/' in url else False
-        }
-    
-    return video_info 
+    if not info:
+        return None
+
+    uniq_h_resolutions, uniq_v_resolutions = extract_unique_resolutions(info.get('formats'))
+
+    duration = info.get('duration') or 0
+    upload_date_raw = info.get('upload_date')
+    if upload_date_raw:
+        try:
+            upload_date = datetime.strptime(upload_date_raw, '%Y%m%d').strftime('%d.%m.%Y')
+        except ValueError:
+            upload_date = 'неизвестно'
+    else:
+        upload_date = 'неизвестно'
+
+    return {
+        'uniq_h_resolutions': uniq_h_resolutions,
+        'uniq_v_resolutions': uniq_v_resolutions,
+        'title': info.get('title') or 'Без названия',
+        'duration': f'{duration // 60}:{duration % 60:02d}',
+        'upload_date': upload_date,
+        'view_count': info.get('view_count'),
+        'like_count': info.get('like_count'),
+        'thumbnail': info.get('thumbnail'),
+        'is_short': '/shorts/' in url,
+    }
 
 
 def format_selector(ctx, resolution=None, is_short=None):
-    formats = ctx.get('formats') #[::-1]
-    best_videos = []
-    for format in formats:
-        res = format['resolution']
-        video_ext = format['video_ext']
-        if is_short:
-            if res.split('x')[-1] == str(resolution) and video_ext == VIDEO_EXT:
-                best_videos.append(format)
-        else:
-            if res.split('x')[0] == str(resolution):
-                best_videos.append(format)
+    formats = ctx.get('formats') or []
+    index = -1 if is_short else 0
+    best_videos = [
+        fmt for fmt in formats
+        if (fmt.get('resolution') or '').split('x')[index] == str(resolution)
+        and (not is_short or fmt.get('video_ext') == VIDEO_EXT)
+    ]
+    if not best_videos:
+        raise NoMatchingFormatError(f'Не найден видеоформат для разрешения {resolution}')
     best_video = best_videos[-1]
-    pprint(best_video)
-    audio_ext = {'mp4': 'm4a', 'webm': 'webm'}[best_video['ext']]
-    best_audio = next(f for f in formats if (
-        f['acodec'] != 'none' and f['vcodec'] == 'none' and f['ext'] == audio_ext))
+
+    audio_ext = {'mp4': 'm4a', 'webm': 'webm'}.get(best_video['ext'], best_video['ext'])
+    best_audio = next(
+        (f for f in formats if f.get('acodec') != 'none' and f.get('vcodec') == 'none' and f.get('ext') == audio_ext),
+        None,
+    )
+    if best_audio is None:
+        raise NoMatchingFormatError('Не найдена аудиодорожка для этого видео')
 
     yield {
         'format_id': f'{best_video["format_id"]}+{best_audio["format_id"]}',
         'ext': best_video['ext'],
         'requested_formats': [best_video, best_audio],
-        # Must be + separated list of protocols
-        'protocol': f'{best_video["protocol"]}+{best_audio["protocol"]}'
+        'protocol': f'{best_video["protocol"]}+{best_audio["protocol"]}',
     }
 
 
-def download_video(url, resolution, is_short, id):
-    os.makedirs(downloads_dir, exist_ok=True)
-    format_selector_choosen = partial(format_selector, resolution=resolution, is_short=is_short)
-    output_file_path = os.path.join(downloads_dir, f'{id}_%(title)s_{resolution}.%(ext)s')
+def download_video(url: str, resolution, is_short: bool, chat_id) -> str:
+    """Скачивает видео в указанном разрешении и возвращает путь к файлу.
+
+    Имя файла строится по id видео, а не по его названию — заголовки
+    YouTube могут содержать символы, недопустимые в именах файлов, и быть
+    очень длинными.
+    """
+    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+    format_selector_chosen = partial(format_selector, resolution=resolution, is_short=is_short)
+    output_template = os.path.join(DOWNLOADS_DIR, f'{chat_id}_%(id)s_{resolution}p.%(ext)s')
     ydl_opts = {
-        'outtmpl': output_file_path,
-        'format': format_selector_choosen,
+        'outtmpl': output_template,
+        'format': format_selector_chosen,
         'quiet': True,
         'no_warnings': True,
-        # 'proxy': '213.139.221.151:9994:WagubQ:HjuXEb'
-        # 'cookiefile': 'cookies_a.txt',
-        # 'cookies-from-browser': True
     }
 
-    ydl = YoutubeDL(ydl_opts)
-    info = ydl.extract_info(url, download=True)
-    actual_output_path = ydl.prepare_filename(info).replace('%(resolution)s', str(resolution)) 
-    return actual_output_path
+    with YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        return ydl.prepare_filename(info)
 
 
-def move_downloaded_file(file_name):
-    # source_path = os.path.join(file_name)
-    source_path = file_name
-    # destination_dir = os.path.dirname(source_path.replace(output_dir, tmp_dir))
-    os.makedirs(downloads_dir, exist_ok=True)
-    os.makedirs(archive_dir, exist_ok=True)
-    
-    destination_path = file_name.replace(downloads_dir, archive_dir)
-    
+def cleanup_download_artifacts(file_path: str) -> None:
+    """Удаляет скачанный файл и любые оставшиеся временные файлы yt-dlp (.part и т.п.)
 
-    print(f'source path {source_path}')
-    print(f'destination_dir {downloads_dir}')
-    print(f'destination_path {destination_path}')
-
+    Вызывается всегда — и после успешной отправки, и после ошибки — чтобы
+    downloads/ не заполнял диск.
+    """
+    if not file_path:
+        return
+    directory = os.path.dirname(file_path) or '.'
+    prefix = os.path.basename(file_path).rsplit('.', 1)[0]
     try:
-        shutil.copy(source_path, destination_path)
-        if os.path.exists(source_path):
-            os.remove(source_path)
-        else:
-            print('Файл не существует')
-   
-        print(f'Файл {file_name} успешно перемещён из {source_path} в {destination_path}.')
-    except Exception as e:
-        print(f'Ошибка в move downloaded при перемещении файла {file_name} из {source_path} в {destination_path}: {e}')
+        names = os.listdir(directory)
+    except OSError:
+        logger.exception('Не удалось прочитать каталог %s для очистки', directory)
+        return
+
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        full_path = os.path.join(directory, name)
+        try:
+            os.remove(full_path)
+            logger.info('Удалён файл %s', full_path)
+        except OSError:
+            logger.exception('Не удалось удалить файл %s', full_path)
