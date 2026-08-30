@@ -22,7 +22,13 @@ from services.tools import (
 logger = logging.getLogger(__name__)
 router = Router()
 
-GREETING_TEXT = 'Отправьте ссылку на видео в формате https://youtube.com/.. или https://youtu.be/..'
+GREETING_TEXT = (
+    'Это старая нестабильная версия бота, рекомендуем перейти на новую, стабильную, расширенную '
+    'версию: https://t.me/tubedrop_bot\n'
+    'This is an old, unstable version of the bot. We recommend switching to the new, stable, '
+    'extended version: https://t.me/tubedrop_bot\n\n'
+    'Отправьте ссылку на видео в формате https://youtube.com/.. или https://youtu.be/..'
+)
 INVALID_URL_TEXT = (
     'Неправильная ссылка, отправьте корректную ссылку на видео '
     'в формате https://youtube.com/.. или https://youtu.be/..'
